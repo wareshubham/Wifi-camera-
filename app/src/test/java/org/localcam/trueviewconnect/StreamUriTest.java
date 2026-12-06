@@ -6,6 +6,28 @@ import static org.junit.Assert.*;
 public class StreamUriTest {
     private static final String DEVICE = "http://192.168.1.19:8888/onvif/device_service";
 
+    @Test public void secureAddressPreservesTlsAndPort() {
+        assertEquals("rtsps://192.168.1.19:554/live/0", StreamUri.resolve(DEVICE, "rtsps://192.168.1.19:554/live/0").toString());
+    }
+    @Test public void securePlaceholderUsesDefaultTlsPort() {
+        assertEquals("rtsps://192.168.1.19:322/live/0", StreamUri.resolve(DEVICE, "rtsps://0.0.0.0/live/0").toString());
+    }
+    @Test public void securePlaybackAddsTlsDefaultPortAndKeepsCredentials() {
+        assertEquals("rtsps://u:p@192.168.1.19:322/live", Protocol.playbackUri(Protocol.withCredentials("rtsps://192.168.1.19/live", "u", "p")).toString());
+    }
+    @Test public void secureEndpointIncludesPort() {
+        assertEquals("192.168.1.19:322", Protocol.tlsEndpoint("rtsps://192.168.1.19/live"));
+        assertEquals("", Protocol.tlsEndpoint("rtsp://192.168.1.19:554/live"));
+    }
+    @Test public void certificatePinRequiresExactMatch() {
+        String a = "a".repeat(64), b = "b".repeat(64);
+        assertTrue(CameraTlsSocketFactory.matches(a,a));
+        assertFalse(CameraTlsSocketFactory.matches(a,b));
+        assertFalse(CameraTlsSocketFactory.matches("",""));
+    }
+    @Test(expected=StreamUri.Invalid.class) public void refusesDifferentSecureHost() {
+        StreamUri.resolve(DEVICE, "rtsps://192.168.1.20/live");
+    }
     @Test public void validRtspUnchanged() {
         assertEquals("rtsp://192.168.1.19:554/live/0?stream=1", StreamUri.resolve(DEVICE, "rtsp://192.168.1.19:554/live/0?stream=1").toString());
     }

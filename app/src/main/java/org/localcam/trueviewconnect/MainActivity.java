@@ -160,7 +160,7 @@ public final class MainActivity extends ComponentActivity {
             LinearLayout c = card(l);
             add(c, text(r.name, 20, TEXT, true), 0);
             String detail = "Not configured";
-            try { if (!r.rtsp.isEmpty()) detail = Protocol.endpoint(r.rtsp, "rtsp").getHost() + "  \u2022  RTSP configured"; else if (!r.onvif.isEmpty()) detail = Protocol.endpoint(r.onvif, "http", "https").getHost() + "  \u2022  ONVIF endpoint"; else if (!r.deviceId.isEmpty()) detail = "Device QR saved; pairing required"; } catch (Exception ignored) {}
+            try { if (!r.rtsp.isEmpty()) detail = Protocol.endpoint(r.rtsp, "rtsp", "rtsps").getHost() + "  \u2022  RTSP configured"; else if (!r.onvif.isEmpty()) detail = Protocol.endpoint(r.onvif, "http", "https").getHost() + "  \u2022  ONVIF endpoint"; else if (!r.deviceId.isEmpty()) detail = "Device QR saved; pairing required"; } catch (Exception ignored) {}
             note(c, detail);
             LinearLayout row = horizontal(); weighted(row, button("Live view", true, () -> showLive(r.copy())), 0); weighted(row, button("Edit", false, () -> showEdit(r.copy())), 7); weighted(row, button("Remove", false, () -> confirmRemove(r)), 7); add(c, row, 12);
         }
@@ -195,7 +195,7 @@ public final class MainActivity extends ComponentActivity {
                 if (u.getUserInfo() != null) throw new IllegalArgumentException("Enter ONVIF credentials in the separate username and password fields"); endpoint = u.toASCIIString();
             }
             if (!stream.isEmpty()) {
-                URI u = Protocol.endpoint(stream, "rtsp");
+                URI u = Protocol.endpoint(stream, "rtsp", "rtsps");
                 if (u.getRawUserInfo() != null) {
                     if (r.user.isEmpty()) {
                         String[] info = u.getRawUserInfo().split(":", 2); r.user = Uri.decode(info[0]); r.password = info.length > 1 ? Uri.decode(info[1]) : "";
@@ -204,7 +204,9 @@ public final class MainActivity extends ComponentActivity {
                 } else stream = u.toASCIIString();
             }
             if (!endpoint.equals(draft.onvif) || !stream.equals(draft.rtsp) || !r.user.equals(draft.user) || !r.password.equals(draft.password)) { r.ptz = ""; r.token = ""; }
-            r.onvif = endpoint; r.rtsp = stream; return r;
+            r.onvif = endpoint; r.rtsp = stream;
+            if (!Protocol.tlsEndpoint(stream).equals(r.tlsPinEndpoint) || !endpoint.equals(draft.onvif)) { r.tlsPin = ""; r.tlsPinEndpoint = ""; }
+            return r;
         }
         void resolved(CameraRecord r) { draft = r.copy(); name.setText(r.name); qr.setText(r.deviceId); onvif.setText(r.onvif); rtsp.setText(r.rtsp); user.setText(r.user); password.setText(r.password); }
     }
@@ -217,11 +219,18 @@ public final class MainActivity extends ComponentActivity {
         add(c, button("Scan camera QR", true, this::scan), 10);
         LinearLayout net = card(l); add(net, text("Local connection", 19, TEXT, true), 0);
         f.onvif = input(net, "ONVIF DEVICE SERVICE (optional)", "http://192.168.1.50/onvif/device_service", record.onvif, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, false);
-        f.rtsp = input(net, "RTSP STREAM (optional)", "rtsp://192.168.1.50:554/stream", record.rtsp, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, false);
+        f.rtsp = input(net, "RTSP / RTSPS STREAM (optional)", "rtsp://192.168.1.50:554/stream", record.rtsp, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, false);
         f.user = input(net, "CAMERA USERNAME", "ONVIF / RTSP user", record.user, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, false);
         f.password = input(net, "CAMERA PASSWORD", "Camera password, not Wi-Fi password", record.password, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, false);
-        f.status = text("Use ONVIF to obtain the actual RTSP stream URI. URLs above are examples, not Trueview-specific defaults.", 13, MUTED, false); add(net, f.status, 12);
+        f.status = text("Use ONVIF to obtain the actual RTSP or encrypted RTSPS stream URI. URLs above are examples, not Trueview-specific defaults.", 13, MUTED, false); add(net, f.status, 12);
         add(net, button("Find stream via ONVIF", false, () -> resolve(f)), 12);
+        if (!record.tlsPin.isEmpty()) add(l, button("Forget saved TLS certificate", false, () -> {
+            new AlertDialog.Builder(this).setTitle("Remove camera certificate pin?")
+                .setMessage("Only do this if you have verified the camera's identity. Save the camera again to persist this change.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Forget", (d,w) -> {
+                    f.draft.tlsPin = ""; f.draft.tlsPinEndpoint = ""; f.status.setText("TLS pin cleared. Save camera to keep this change.");
+                }).show();
+        }), 8);
         add(l, button("Save camera", true, () -> {
             CameraRecord r; try { r = f.read(); } catch (IllegalArgumentException e) { message(e.getMessage()); return; }
             if (r.onvif.isEmpty() && r.rtsp.isEmpty() && r.deviceId.isEmpty()) { message("Enter a camera address or scan its label first."); return; }
@@ -241,13 +250,13 @@ public final class MainActivity extends ComponentActivity {
     private void importQr(String raw) {
         if (raw.length() > 4096) { message("QR content is too large."); return; }
         Form f = form; if (f == null) return; String s = raw.trim();
-        if (s.regionMatches(true, 0, "rtsp://", 0, 7)) {
+        if (s.regionMatches(true, 0, "rtsp://", 0, 7) || s.regionMatches(true, 0, "rtsps://", 0, 8)) {
             try {
-                URI u = Protocol.endpoint(s, "rtsp"); f.rtsp.setText(Protocol.stripUserInfo(u));
+                URI u = Protocol.endpoint(s, "rtsp", "rtsps"); f.rtsp.setText(Protocol.stripUserInfo(u));
                 if (u.getRawUserInfo() != null) {
                     String[] info = u.getRawUserInfo().split(":", 2); f.user.setText(Uri.decode(info[0])); f.password.setText(info.length > 1 ? Uri.decode(info[1]) : "");
                 }
-                f.status.setText("RTSP URL imported. Verify this camera before connecting."); return;
+                f.status.setText("RTSP/RTSPS URL imported. Verify this camera before connecting."); return;
             } catch (IllegalArgumentException ignored) {}
         }
         f.qr.setText(raw); f.status.setText("QR captured. If this is a proprietary device identifier, use TrueCloud for initial setup and enter the local endpoint here.");
@@ -268,7 +277,9 @@ public final class MainActivity extends ComponentActivity {
                         String[] info = streamUri.getRawUserInfo().split(":", 2);
                         r.user = Uri.decode(info[0]); r.password = info.length > 1 ? Uri.decode(info[1]) : "";
                     }
-                    r.rtsp = Protocol.stripUserInfo(streamUri); r.ptz = p.ptz; r.token = p.token; f.resolved(r);
+                    r.rtsp = Protocol.stripUserInfo(streamUri); r.ptz = p.ptz; r.token = p.token;
+                    if (!Protocol.tlsEndpoint(r.rtsp).equals(r.tlsPinEndpoint)) { r.tlsPin = ""; r.tlsPinEndpoint = ""; }
+                    f.resolved(r);
                     f.status.setText("Stream resolved. " + (r.ptz.isEmpty() ? "No PTZ advertised for this profile." : "PTZ available.") + " Save or test the stream.");
                 });
             }).setNegativeButton("Cancel", null).show();
@@ -374,24 +385,67 @@ public final class MainActivity extends ComponentActivity {
     }
     private void startPlayer() {
         releasePlayer(); if (liveCamera == null || playerView == null || !screen.equals("live")) return;
-        if (liveStatus != null) liveStatus.setText("Connecting via RTSP over TCP...");
         try {
-            String stream = Protocol.withCredentials(liveCamera.rtsp, liveCamera.user, liveCamera.password);
+            URI playback = Protocol.playbackUri(Protocol.withCredentials(liveCamera.rtsp, liveCamera.user, liveCamera.password));
+            boolean secure = playback.getScheme().equalsIgnoreCase("rtsps");
+            String stream = playback.toASCIIString();
+            String tlsEndpoint = Protocol.tlsEndpoint(stream);
+            String pin = tlsEndpoint.equals(liveCamera.tlsPinEndpoint) ? liveCamera.tlsPin : "";
+            CameraTlsSocketFactory cameraTls = secure ? new CameraTlsSocketFactory(playback, pin) : null;
+            if (liveStatus != null) liveStatus.setText(secure ? "Connecting via encrypted RTSPS (TLS)..." : "Connecting via RTSP over TCP...");
             player = new ExoPlayer.Builder(this).build(); playerView.setPlayer(player); player.setVolume(muted ? 0f : 1f);
             player.addListener(new Player.Listener() {
                 @Override public void onPlaybackStateChanged(int state) {
                     if (liveStatus == null) return;
                     if (state == Player.STATE_BUFFERING) liveStatus.setText("Connecting / buffering...");
-                    else if (state == Player.STATE_READY) liveStatus.setText("Stream ready \u2022 local RTSP");
+                    else if (state == Player.STATE_READY) liveStatus.setText(secure ? "Stream ready \u2022 encrypted RTSPS" : "Stream ready \u2022 local RTSP");
                     else if (state == Player.STATE_ENDED) liveStatus.setText("Stream ended; reconnect if needed.");
                 }
                 @Override public void onPlayerError(PlaybackException error) {
-                    String msg = "Playback failed (" + error.getErrorCodeName() + "). Check address, credentials and H.264 stream support.";
+                    if (cameraTls != null && cameraTls.certificateRejected) {
+                        if (liveStatus != null) liveStatus.setText("Camera TLS certificate rejected.");
+                        if (pin.isEmpty() && !cameraTls.presentedFingerprint.isEmpty()) {
+                            showCertificateApproval(tlsEndpoint, cameraTls.presentedFingerprint);
+                        } else message("Camera certificate changed or failed verification. Check the camera identity before resetting its saved certificate.");
+                        return;
+                    }
+                    String msg = "Playback failed (" + error.getErrorCodeName() + "). Check address, credentials, TLS port and H.264 stream support.";
+                    if (secure) {
+                        Throwable cause = error;
+                        while (cause != null) {
+                            if (cause instanceof javax.net.ssl.SSLException) { msg = "Secure connection failed (TLS handshake). Check camera TLS settings, certificate and port."; break; }
+                            if (cause instanceof java.net.ConnectException) { msg = "Camera refused the RTSPS connection. Check the advertised TLS port."; break; }
+                            if (cause instanceof java.net.SocketTimeoutException) { msg = "RTSPS connection timed out."; break; }
+                            if (cause.getCause() == cause) break; cause = cause.getCause();
+                        }
+                    }
                     if (liveStatus != null) liveStatus.setText(msg); else message(msg);
                 }
             });
-            player.setMediaSource(new RtspMediaSource.Factory().setForceUseRtpTcp(true).createMediaSource(MediaItem.fromUri(stream))); player.prepare(); player.play();
+            RtspMediaSource.Factory source = new RtspMediaSource.Factory().setForceUseRtpTcp(true);
+            if (cameraTls != null) source.setSocketFactory(cameraTls);
+            player.setMediaSource(source.createMediaSource(MediaItem.fromUri(stream))); player.prepare(); player.play();
         } catch (Exception e) { releasePlayer(); if (liveStatus != null) liveStatus.setText("Invalid or unsupported RTSP configuration."); else message("Invalid or unsupported RTSP configuration."); }
+    }
+    private void showCertificateApproval(String endpoint, String fingerprint) {
+        if (liveCamera == null || !screen.equals("live") || !endpoint.equals(Protocol.tlsEndpoint(liveCamera.rtsp))) return;
+        String formatted = fingerprint.replaceAll("(.{2})(?!$)", "$1:").toUpperCase(Locale.ROOT);
+        new AlertDialog.Builder(this).setTitle("Unverified camera certificate")
+            .setMessage("This camera certificate is not trusted by Android or does not match its IP address. Verify its SHA-256 fingerprint using the camera's trusted documentation or a trusted direct connection before approving it.\n\nEndpoint: " + endpoint + "\n\nSHA-256:\n" + formatted + "\n\nApproving pins only this exact certificate to this camera; no other certificate will be accepted.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("I verified the fingerprint", (d,w) -> {
+                if (liveCamera == null || !screen.equals("live") || !endpoint.equals(Protocol.tlsEndpoint(liveCamera.rtsp))) return;
+                liveCamera.tlsPin = fingerprint; liveCamera.tlsPinEndpoint = endpoint;
+                List<CameraRecord> next = new ArrayList<>(cameras);
+                for (int i=0; i<next.size(); i++) {
+                    CameraRecord saved = next.get(i);
+                    if (saved.id.equals(liveCamera.id) && endpoint.equals(Protocol.tlsEndpoint(saved.rtsp))) {
+                        CameraRecord copy = saved.copy(); copy.tlsPin = fingerprint; copy.tlsPinEndpoint = endpoint;
+                        next.set(i,copy); persist(next); break;
+                    }
+                }
+                startPlayer();
+            }).show();
     }
     private void releasePlayer() { if (player != null) { if (playerView != null) playerView.setPlayer(null); player.release(); player = null; } }
     private void ptz(float x, float y) {

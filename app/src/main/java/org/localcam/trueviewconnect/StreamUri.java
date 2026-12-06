@@ -25,20 +25,19 @@ final class StreamUri {
 
         String lower = raw.toLowerCase(Locale.ROOT);
         String authority, tail;
-        if (lower.startsWith("rtsp://")) {
-            String remainder = raw.substring(7);
+        String scheme = lower.startsWith("rtsps:") ? "rtsps" : "rtsp";
+        if (lower.startsWith("rtsp://") || lower.startsWith("rtsps://")) {
+            String remainder = raw.substring(scheme.length()+3);
             int split = remainder.length();
             int slash = remainder.indexOf('/'), query = remainder.indexOf('?');
             if (slash >= 0) split = Math.min(split, slash);
             if (query >= 0) split = Math.min(split, query);
             authority = remainder.substring(0, split);
             tail = remainder.substring(split);
-        } else if (lower.startsWith("rtsp:/")) {
-            authority = ""; tail = raw.substring(5);
+        } else if (lower.startsWith("rtsp:/") || lower.startsWith("rtsps:/")) {
+            authority = ""; tail = raw.substring(scheme.length()+1);
         } else if (raw.startsWith("/") && !raw.startsWith("//")) {
             authority = ""; tail = raw;
-        } else if (lower.startsWith("rtsps:")) {
-            throw new Invalid("Camera returned an encrypted RTSPS stream. This player currently supports RTSP only.", raw);
         } else {
             throw new Invalid("Camera did not return a recognized RTSP address or absolute stream path.", raw);
         }
@@ -82,8 +81,9 @@ final class StreamUri {
             throw new Invalid("Camera advertised a different RTSP host. For safety, use a manually verified stream URL.", raw);
         if (authority.isEmpty() && tail.isEmpty())
             throw new Invalid("Camera returned an empty RTSP address.", raw);
-        String normalized = "rtsp://" + (userInfo == null ? "" : userInfo + "@") + host + portText + escapeTail(tail);
-        try { return Protocol.endpoint(normalized, "rtsp"); }
+        if (scheme.equals("rtsps") && portText.isEmpty()) portText = ":322";
+        String normalized = scheme + "://" + (userInfo == null ? "" : userInfo + "@") + host + portText + escapeTail(tail);
+        try { return Protocol.endpoint(normalized, "rtsp", "rtsps"); }
         catch (IllegalArgumentException e) { throw new Invalid("Camera returned an RTSP address that could not be normalized.", raw); }
     }
 

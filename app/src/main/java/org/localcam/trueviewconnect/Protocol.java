@@ -43,13 +43,27 @@ final class Protocol {
         return u.getScheme() + "://" + authority + (u.getRawPath() == null ? "" : u.getRawPath()) + (u.getRawQuery() == null ? "" : "?" + u.getRawQuery());
     }
     static String withCredentials(String url, String user, String pass) {
-        URI u = endpoint(url, "rtsp");
+        URI u = endpoint(url, "rtsp", "rtsps");
         if (user.isEmpty()) return u.toASCIIString();
         try {
             String auth = encodeUserInfo(user) + ":" + encodeUserInfo(pass);
             String clean = stripUserInfo(u); int split = clean.indexOf("://") + 3;
             return clean.substring(0, split) + auth + "@" + clean.substring(split);
         } catch (Exception e) { throw new IllegalArgumentException("Invalid camera credentials"); }
+    }
+    static URI playbackUri(String url) {
+        URI u = endpoint(url, "rtsp", "rtsps");
+        if (!u.getScheme().equalsIgnoreCase("rtsps") || u.getPort() >= 0) return u;
+        String clean = u.toASCIIString();
+        int end = clean.indexOf("://") + 3 + u.getRawAuthority().length();
+        return URI.create(clean.substring(0, end) + ":322" + clean.substring(end));
+    }
+    static String tlsEndpoint(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            URI u = playbackUri(url);
+            return u.getScheme().equalsIgnoreCase("rtsps") ? u.getHost().toLowerCase(Locale.ROOT) + ":" + u.getPort() : "";
+        } catch (IllegalArgumentException e) { return ""; }
     }
     private static String encodeUserInfo(String s) {
         StringBuilder out = new StringBuilder();
