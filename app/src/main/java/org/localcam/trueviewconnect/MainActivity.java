@@ -60,6 +60,7 @@ public final class MainActivity extends ComponentActivity {
     private android.view.SurfaceView compatView;
     private boolean preferCompat = false;
     private String lastPlaybackDiagnostic = "";
+    private String lastSdpDiagnostic = "";
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -393,7 +394,7 @@ public final class MainActivity extends ComponentActivity {
     }
     private void startPlayer() {
         releasePlayer(); if (liveCamera == null || playerView == null || !screen.equals("live")) return;
-        lastPlaybackDiagnostic = "";
+        lastPlaybackDiagnostic = ""; lastSdpDiagnostic = "";
         if (preferCompat) { startCompat(); return; }
         playerView.setVisibility(View.VISIBLE);
         if (compatView != null) compatView.setVisibility(View.GONE);
@@ -451,10 +452,11 @@ public final class MainActivity extends ComponentActivity {
         if (busyGeneration == generation) return;
         CameraRecord snapshot = liveCamera.copy();
         String previous = lastPlaybackDiagnostic;
+        String sdp = lastSdpDiagnostic;
         releasePlayer();
         runTask(liveStatus, "Checking TLS, RTSP and SDP...", () -> StreamDiagnostics.probe(snapshot), report -> {
             if (liveStatus != null) liveStatus.setText("Diagnostic complete. Reconnect to resume playback.");
-            String details = (previous.isEmpty() ? "" : "Playback error:\n" + previous + "\n\n") + report;
+            String details = (previous.isEmpty() ? "" : "Playback error:\n" + previous + "\n\n") + (sdp.isEmpty() ? "" : "Playback media description:\n" + sdp + "\n") + report;
             TextView view = text(details, 14, TEXT, false);
             view.setPadding(dp(16),dp(12),dp(16),dp(12)); view.setTextIsSelectable(true);
             ScrollView scroll = new ScrollView(this); scroll.addView(view);
@@ -510,6 +512,9 @@ public final class MainActivity extends ComponentActivity {
                 if (generation != page || !preferCompat || compat == null) return;
                 if (liveStatus != null) liveStatus.setText(message); else message(message);
                 if (message.startsWith("Compatibility mode failed")) lastPlaybackDiagnostic = message;
+            }); }
+            @Override public void description(String report) { runOnUiThread(() -> {
+                if (generation == page && preferCompat && compat != null) lastSdpDiagnostic = report;
             }); }
             @Override public void certificate(String endpoint,String fingerprint) { runOnUiThread(() -> {
                 if (generation == page && preferCompat && compat != null) showCertificateApproval(endpoint,fingerprint);

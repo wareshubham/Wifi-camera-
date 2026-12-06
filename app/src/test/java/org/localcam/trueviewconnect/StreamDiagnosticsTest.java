@@ -4,6 +4,19 @@ import static org.junit.Assert.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 public class StreamDiagnosticsTest {
+    @Test public void describesRealCodecPayloadAndFmtpWithoutSecrets() {
+        String result = StreamDiagnostics.sdpSummary("v=0\rm=video\t0 RTP/AVP 98\ra=rtpmap: 98 H265/90000\ra=fmtp:98 sprop-vps=PRIVATE; sprop-sps=PRIVATE\ra=control:rtsps://user:pass@camera/secret\r");
+        assertTrue(result.contains("Codec: H265 / payload 98 / clock 90000"));
+        assertTrue(result.contains("sprop-vps present"));
+        assertTrue(result.contains("sprop-sps present"));
+        assertFalse(result.contains("PRIVATE"));
+        assertFalse(result.contains("user:pass"));
+    }
+    @Test public void noInventedCodecWhenMappingIsAbsent() {
+        String result = StreamDiagnostics.sdpSummary("m=video 0 RTP/AVP 96\r\n");
+        assertTrue(result.contains("codec mappings: 0"));
+        assertFalse(result.contains("H264"));
+    }
     @Test public void extractsStatusAndAuthWithoutSecrets() throws Exception {
         String msg = "RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"private\", nonce=\"secret\"\r\nContent-Length: 0\r\n\r\n";
         StreamDiagnostics.Response r = StreamDiagnostics.readResponse(new ByteArrayInputStream(msg.getBytes(StandardCharsets.US_ASCII)));

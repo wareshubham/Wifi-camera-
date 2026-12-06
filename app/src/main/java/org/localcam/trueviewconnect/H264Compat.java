@@ -17,6 +17,7 @@ final class H264Compat implements AutoCloseable {
     interface Listener {
         void status(String message);
         void certificate(String endpoint, String fingerprint);
+        default void description(String report) {}
     }
     private static final int LIMIT = 4 * 1024 * 1024;
     private static final byte[] START = {0,0,0,1};
@@ -77,6 +78,7 @@ final class H264Compat implements AutoCloseable {
             stage = "DESCRIBE";
             Response description = request("DESCRIBE",endpoint,"Accept: application/sdp\r\n");
             ensureOk(description,stage);
+            if (!stopped) listener.description("Playback DESCRIBE: " + description.code + "\n" + StreamDiagnostics.sdpSummary(description.body));
             Video video = selectVideo(description.body);
             URI base = endpoint;
             String advertisedBase = description.headers.get("content-base");
@@ -259,16 +261,16 @@ final class H264Compat implements AutoCloseable {
     static Video selectVideo(String sdp)throws IOException{
         String aggregate="";List<String> section=new ArrayList<>();List<List<String>> tracks=new ArrayList<>();
         boolean media=false;
-        for(String raw:sdp.split("\\r?\\n")){
+        for(String raw:sdp.split("\\r\\n|\\n|\\r")){
             String l=raw.trim();
             if(l.startsWith("m=")){media=true;section=new ArrayList<>();tracks.add(section);}
             if(media)section.add(l);else if(l.startsWith("a=control:"))aggregate=l.substring(10).trim();
         }
         for(List<String> track:tracks){
-            if(track.isEmpty()||!track.get(0).startsWith("m=video "))continue;
-            String[] m=track.get(0).split("\\s+");if(m.length<4)continue;
+            if(track.isEmpty()||!track.get(0).regionMatches(true,0,"m=",0,2))continue;
+            String[] m=track.get(0).substring(2).trim().split("\\s+");if(m.length<4||!m[0].equalsIgnoreCase("video"))continue;
             for(String l:track){
-                Matcher map=Pattern.compile("(?i)^a=rtpmap:(\\d+)\\s+H264/90000(?:/\\d+)?$").matcher(l);
+                Matcher map=Pattern.compile("(?i)^a=rtpmap:\\s*(\\d{1,3})\\s+H264\\s*/\\s*90000(?:\\s*/\\s*\\d+)?$").matcher(l);
                 if(!map.matches())continue;
                 if(m[2].toUpperCase(Locale.ROOT).contains("SAVP"))throw new IOException("SRTP media encryption is not supported by this compatibility mode.");
                 if(!m[2].equalsIgnoreCase("RTP/AVP")&&!m[2].equalsIgnoreCase("RTP/AVP/TCP"))throw new IOException("Unsupported RTP video transport.");

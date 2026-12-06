@@ -37,10 +37,16 @@ final class StreamDiagnostics {
     }
 
     static String probe(CameraRecord camera) {
-        StringBuilder report = new StringBuilder("Read-only RTSP diagnostic (no credentials sent)\n");
+        StringBuilder report = new StringBuilder("Read-only RTSP diagnostic (stored credentials used only over verified TLS; secrets omitted)\n");
         String stage = "Preparing connection";
         try {
-            URI uri = Protocol.playbackUri(Protocol.stripUserInfo(Protocol.endpoint(camera.rtsp, "rtsp", "rtsps")));
+            URI supplied = Protocol.playbackUri(Protocol.withCredentials(camera.rtsp, camera.user, camera.password));
+            URI uri = URI.create(Protocol.stripUserInfo(supplied));
+            String username = camera.user, password = camera.password;
+            if (username.isEmpty() && supplied.getUserInfo() != null) {
+                String[] info = supplied.getUserInfo().split(":", 2);
+                username = info[0]; password = info.length > 1 ? info[1] : "";
+            }
             boolean secure = "rtsps".equalsIgnoreCase(uri.getScheme());
             int port = uri.getPort() < 0 ? 554 : uri.getPort();
             report.append("Endpoint: ").append(uri.getHost()).append(":").append(port).append("\nProtocol: ").append(uri.getScheme()).append("\n");
@@ -80,7 +86,20 @@ final class StreamDiagnostics {
                 send(out, "DESCRIBE", uri, 2);
                 Response describe = readResponse(in);
                 report.append("DESCRIBE: ").append(describe.code).append("\n");
-                if (describe.code == 401) report.append("Authentication: ").append(describe.auth).append("\nCamera requires authentication for this unauthenticated probe.\n");
+                if (describe.code == 401) {
+                    report.append("Authentication: ").append(describe.auth).append("\n");
+                    if (!secure) report.append("Authenticated diagnostics require verified TLS; no credentials sent.\n");
+                    else if (username.isEmpty()) report.append("No camera username is configured. Enter the legitimate camera credentials to obtain authenticated SDP.\n");
+                    else if (describe.challenge.isEmpty()) report.append("Digest challenge missing or unsupported; no credentials sent.\n");
+                    else {
+                        stage = "Authenticated DESCRIBE";
+                        String authorization = H264Compat.digest(describe.challenge, username, password, "DESCRIBE", uri.toASCIIString(), 1);
+                        send(out, "DESCRIBE", uri, 3, authorization);
+                        describe = readResponse(in);
+                        report.append("Authenticated DESCRIBE: ").append(describe.code).append("\n");
+                        if (describe.code == 401) report.append("Configured camera credentials rejected.\n");
+                    }
+                }
                 if (describe.code == 200) report.append(sdpSummary(describe.body));
                 if (describe.code >= 300 && describe.code < 400) report.append("Camera requested a redirect; not followed.\n");
             }
@@ -91,22 +110,26 @@ final class StreamDiagnostics {
     }
 
     private static void send(OutputStream out, String method, URI uri, int seq) throws IOException {
-        String request = method + " " + uri.toASCIIString() + " RTSP/1.0\r\nCSeq: " + seq + "\r\nUser-Agent: TrueViewConnect-Diagnostic/0.1.3\r\n" +
+        send(out, method, uri, seq, "");
+    }
+    private static void send(OutputStream out, String method, URI uri, int seq, String authorization) throws IOException {
+        String request = method + " " + uri.toASCIIString() + " RTSP/1.0\r\nCSeq: " + seq + "\r\nUser-Agent: TrueViewConnect-Diagnostic/0.1.5\r\n" +
+            (authorization.isEmpty() ? "" : "Authorization: " + authorization + "\r\n") +
             ("DESCRIBE".equals(method) ? "Accept: application/sdp\r\n" : "") + "\r\n";
-        out.write(request.getBytes(StandardCharsets.US_ASCII)); out.flush();
+        out.write(request.getBytes(StandardCharsets.UTF_8)); out.flush();
     }
 
     static final class Response {
         final int code;
-        final String auth, body;
-        Response(int code, String auth, String body) { this.code = code; this.auth = auth; this.body = body; }
+        final String auth, body, challenge;
+        Response(int code, String auth, String body, String challenge) { this.code = code; this.auth = auth; this.body = body; this.challenge = challenge; }
     }
 
     static Response readResponse(InputStream in) throws IOException {
         Matcher status = STATUS.matcher(line(in));
         if (!status.matches()) throw new IOException("Unexpected RTSP status");
         int size = 0;
-        String auth = "not advertised";
+        String auth = "not advertised", challenge = "";
         for (int n=0;;n++) {
             if (n >= 100) throw new IOException("Too many headers");
             String h = line(in);
@@ -120,7 +143,7 @@ final class StreamDiagnostics {
                 if (size < 0 || size > 262144) throw new IOException("Unexpected content length");
             } else if (key.equals("www-authenticate")) {
                 String lower = value.toLowerCase(Locale.ROOT);
-                if (lower.startsWith("digest")) auth = "Digest";
+                if (lower.startsWith("digest ")) { auth = "Digest"; challenge = value; }
                 else if (lower.startsWith("basic") && !auth.equals("Digest")) auth = "Basic";
                 else if (auth.equals("not advertised")) auth = "Other";
             }
@@ -131,7 +154,7 @@ final class StreamDiagnostics {
             if (k < 0) throw new EOFException();
             n += k;
         }
-        return new Response(Integer.parseInt(status.group(1)), auth, new String(data,StandardCharsets.UTF_8));
+        return new Response(Integer.parseInt(status.group(1)), auth, new String(data,StandardCharsets.UTF_8), challenge);
     }
 
     private static String line(InputStream in) throws IOException {
@@ -148,23 +171,43 @@ final class StreamDiagnostics {
     static String sdpSummary(String body) {
         StringBuilder s = new StringBuilder();
         boolean srtp = false, crypto = false, fingerprint = false;
-        int count = 0;
-        for (String line : body.split("\\r?\\n")) {
-            String l = line.trim();
-            if (l.startsWith("m=")) {
-                String[] parts = l.substring(2).split("\\s+");
-                if (parts.length >= 3 && parts[0].matches("video|audio|application|text|message") && parts[2].matches("[A-Za-z0-9/.-]{1,60}")) {
-                    s.append("Media: ").append(parts[0]).append(" / ").append(parts[2]).append("\n");
+        int media = 0, maps = 0, fmtps = 0, controls = 0;
+        String[] lines = body.split("\\r\\n|\\n|\\r");
+        s.append("SDP body: ").append(body.getBytes(StandardCharsets.UTF_8).length).append(" bytes; ").append(lines.length).append(" lines\n");
+        for (String line : lines) {
+            String l = line.trim(), lower = l.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("m=")) {
+                String[] parts = l.substring(2).trim().split("\\s+");
+                if (parts.length >= 3 && parts[0].matches("[A-Za-z0-9_.-]{1,32}") && parts[2].matches("[A-Za-z0-9/.-]{1,60}")) {
+                    s.append("Media: ").append(parts[0]).append(" / ").append(parts[2]).append(" / payloads:");
+                    for (int i=3;i<Math.min(parts.length,20);i++) if (parts[i].matches("\\d{1,3}")) s.append(" ").append(parts[i]);
+                    s.append("\n");
                     srtp |= parts[2].toUpperCase(Locale.ROOT).contains("SAVP");
-                    if (++count >= 20) break;
+                    if (++media >= 20) break;
                 }
-            } else if (l.startsWith("a=rtpmap:")) {
-                Matcher m = Pattern.compile("^a=rtpmap:\\d+\\s+([A-Za-z0-9_.-]{1,32})/\\d+(?:/\\d+)?$").matcher(l);
-                if (m.matches()) s.append("Codec: ").append(m.group(1)).append("\n");
-            } else if (l.startsWith("a=crypto:")) crypto = true;
-            else if (l.startsWith("a=fingerprint:")) fingerprint = true;
-            if (s.length() > 3000) break;
+            } else if (lower.startsWith("a=rtpmap:")) {
+                Matcher m = Pattern.compile("(?i)^a=rtpmap:\\s*(\\d{1,3})\\s+([A-Za-z0-9_.+-]{1,32})\\s*/\\s*(\\d{1,9})(?:\\s*/\\s*(\\d{1,3}))?$").matcher(l);
+                if (m.matches()) {
+                    maps++;
+                    s.append("Codec: ").append(m.group(2)).append(" / payload ").append(m.group(1)).append(" / clock ").append(m.group(3));
+                    if (m.group(4) != null) s.append(" / channels ").append(m.group(4));
+                    s.append("\n");
+                } else s.append("Malformed/nonstandard rtpmap attribute (value omitted)\n");
+            } else if (lower.startsWith("a=fmtp:")) {
+                fmtps++;
+                Matcher m = Pattern.compile("(?i)^a=fmtp:\\s*(\\d{1,3})(?:\\s+.*)?$").matcher(l);
+                s.append("fmtp: payload ").append(m.matches() ? m.group(1) : "unknown");
+                for (String key : new String[]{"sprop-parameter-sets", "sprop-vps", "sprop-sps", "sprop-pps", "profile-level-id", "packetization-mode", "config", "mode"}) {
+                    if (Pattern.compile("(?:^|[;\\s])" + key + "\\s*=", Pattern.CASE_INSENSITIVE).matcher(l).find()) s.append(" / ").append(key).append(" present");
+                }
+                s.append("\n");
+            } else if (lower.startsWith("a=control:")) { controls++; s.append("Control attribute: present (URI omitted)\n"); }
+            else if (lower.startsWith("a=crypto:")) crypto = true;
+            else if (lower.startsWith("a=fingerprint:")) fingerprint = true;
+            else if (lower.startsWith("a=key-mgmt:")) crypto = true;
+            if (s.length() > 5000) { s.append("Summary truncated\n"); break; }
         }
+        s.append("Media sections: ").append(media).append("; codec mappings: ").append(maps).append("; fmtp attributes: ").append(fmtps).append("; control attributes: ").append(controls).append("\n");
         s.append("SRTP transport advertised: ").append(srtp ? "yes" : "not detected").append("\n");
         s.append("SDP crypto attribute: ").append(crypto ? "present (key omitted)" : "not detected").append("\n");
         s.append("SDP fingerprint attribute: ").append(fingerprint ? "present" : "not detected").append("\n");
