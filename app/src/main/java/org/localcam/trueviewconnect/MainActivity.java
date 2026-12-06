@@ -263,7 +263,12 @@ public final class MainActivity extends ComponentActivity {
                 Onvif.Profile p = services.profiles.get(which);
                 runTask(f.status, "Requesting RTSP stream URI...", () -> Onvif.stream(r, services, p), uri -> {
                     if (!sameConnectionForm(f, r)) { f.status.setText("Camera settings changed; run discovery again."); return; }
-                    r.rtsp = uri; r.ptz = p.ptz; r.token = p.token; f.resolved(r);
+                    URI streamUri = URI.create(uri);
+                    if (streamUri.getRawUserInfo() != null && r.user.isEmpty()) {
+                        String[] info = streamUri.getRawUserInfo().split(":", 2);
+                        r.user = Uri.decode(info[0]); r.password = info.length > 1 ? Uri.decode(info[1]) : "";
+                    }
+                    r.rtsp = Protocol.stripUserInfo(streamUri); r.ptz = p.ptz; r.token = p.token; f.resolved(r);
                     f.status.setText("Stream resolved. " + (r.ptz.isEmpty() ? "No PTZ advertised for this profile." : "PTZ available.") + " Save or test the stream.");
                 });
             }).setNegativeButton("Cancel", null).show();
@@ -399,6 +404,26 @@ public final class MainActivity extends ComponentActivity {
             try {
                 T result = task.call(); runOnUiThread(() -> { if (isFinishing() || isDestroyed() || page != generation) return; busyGeneration = -1; success.accept(result); });
             } catch (Exception error) {
+                if (error instanceof StreamUri.Invalid) {
+                    StreamUri.Invalid invalid = (StreamUri.Invalid) error;
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed() || page != generation) return;
+                        busyGeneration = -1;
+                        if (status != null) status.setText(invalid.getMessage());
+                        AlertDialog.Builder diagnostic = new AlertDialog.Builder(this)
+                            .setTitle("Camera stream address")
+                            .setMessage(invalid.getMessage() + "\n\nONVIF profiles were found, but the camera returned an unusable stream address.")
+                            .setPositiveButton("OK", null);
+                        if (!invalid.raw.isEmpty()) diagnostic.setNeutralButton("Inspect raw response", (dialog, which) -> {
+                            TextView raw = text(invalid.raw, 14, TEXT, false);
+                            raw.setTextIsSelectable(true); raw.setPadding(dp(20), dp(12), dp(20), dp(12));
+                            new AlertDialog.Builder(this).setTitle("Private camera response (may contain credentials)")
+                                .setView(raw).setPositiveButton("Close", null).show();
+                        });
+                        diagnostic.show();
+                    });
+                    return;
+                }
                 // Do not print camera URLs, QR contents or credentials in error messages.
                 String reason = error instanceof java.net.SocketTimeoutException ? "Connection timed out. Check camera IP, Wi-Fi and ONVIF port." : error instanceof java.net.ConnectException ? "Camera refused the connection. Check its address and ONVIF service." : error instanceof java.net.UnknownHostException ? "Camera host could not be resolved." : error.getClass() == java.io.IOException.class || error.getClass() == IllegalArgumentException.class ? error.getMessage() : "Camera operation failed. Check compatibility, network and credentials.";
                 final String safe = reason == null ? "Camera operation failed" : reason;

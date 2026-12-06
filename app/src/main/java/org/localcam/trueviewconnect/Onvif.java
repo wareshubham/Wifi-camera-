@@ -107,9 +107,9 @@ final class Onvif {
     static String stream(CameraRecord camera, Services services, Profile profile) throws Exception {
         String body = "<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup><trt:ProfileToken>" + Protocol.xml(profile.token) + "</trt:ProfileToken></trt:GetStreamUri>";
         Document d = soap(services.media, MEDIA, "GetStreamUri", body, camera.user, camera.password);
-        String uri = Protocol.first(d.getDocumentElement(), "Uri");
-        if (uri.isEmpty()) throw new IOException("Camera did not return a stream URI");
-        return Protocol.sameHostEndpoint(camera.onvif, uri, "rtsp").toString();
+        Element mediaUri = Protocol.firstElement(d.getDocumentElement(), "MediaUri");
+        String uri = Protocol.first(mediaUri != null ? mediaUri : d.getDocumentElement(), "Uri");
+        return StreamUri.resolve(camera.onvif, uri).toString();
     }
     static void move(CameraRecord camera, float x, float y) throws Exception {
         if (camera.ptz.isEmpty() || camera.token.isEmpty()) throw new IOException("This profile does not advertise PTZ");
