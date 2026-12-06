@@ -56,6 +56,9 @@ public final class MainActivity extends ComponentActivity {
     private ExoPlayer player;
     private PlayerView playerView;
     private TextView liveStatus, ptzStatus;
+    private H264Compat compat;
+    private android.view.SurfaceView compatView;
+    private boolean preferCompat = false;
     private String lastPlaybackDiagnostic = "";
 
     @Override public void onCreate(Bundle state) {
@@ -137,7 +140,7 @@ public final class MainActivity extends ComponentActivity {
         add(l, button("\u2039  Cameras", false, this::showHome), 0); title(l, heading); note(l, subtitle);
     }
     private void showHome() {
-        full = false; liveCamera = null;
+        full = false; liveCamera = null; preferCompat = false;
         LinearLayout l = page("home", true);
         add(l, text("LOCAL CAMERA VIEWER", 12, ACCENT, true), 0);
         add(l, text("TrueView Connect", 31, TEXT, true), 4);
@@ -371,6 +374,7 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout top = horizontal(); weighted(top, button(full ? "Exit full screen" : "\u2039  Cameras", false, () -> { if (full) { full = false; showLive(liveCamera); } else showHome(); }), 0);
         weighted(top, button(full ? "Reconnect" : "Full screen", false, () -> { if (full) startPlayer(); else { full = true; showLive(liveCamera); } }), 8); add(l, top, 0);
         if (!full) { add(l, text(record.name, 20, TEXT, true), 9); liveStatus = text("Connecting...", 12, MUTED, false); add(l, liveStatus, 4); } else liveStatus = null;
+        compatView = null;
         playerView = new PlayerView(this); playerView.setBackgroundColor(Color.BLACK); playerView.setUseController(true); playerView.setControllerShowTimeoutMs(2500);
         LinearLayout.LayoutParams pv = new LinearLayout.LayoutParams(-1, 0, 1); pv.topMargin = dp(8); l.addView(playerView, pv);
         if (!full) {
@@ -380,6 +384,8 @@ public final class MainActivity extends ComponentActivity {
                 ptzStatus = text("PTZ: tap for a short movement", 12, MUTED, false); add(l, ptzStatus, 6);
                 LinearLayout row = horizontal(); weighted(row, button("\u2190", false, () -> ptz(-0.35f, 0)), 0); weighted(row, button("\u2191", false, () -> ptz(0, 0.35f)), 5); weighted(row, button("Stop", false, () -> ptz(0, 0)), 5); weighted(row, button("\u2193", false, () -> ptz(0, -0.35f)), 5); weighted(row, button("\u2192", false, () -> ptz(0.35f, 0)), 5); add(l, row, 4);
             }
+            add(l, button("H.264 compatibility mode", false, () -> { preferCompat = true; startPlayer(); }), 8);
+            add(l, button("Standard player", false, () -> { preferCompat = false; startPlayer(); }), 4);
             add(l, button("Diagnose stream", false, this::diagnoseStream), 8);
             add(l, button("Edit / save camera", false, () -> { full = false; showEdit(liveCamera); }), 8);
         }
@@ -388,6 +394,9 @@ public final class MainActivity extends ComponentActivity {
     private void startPlayer() {
         releasePlayer(); if (liveCamera == null || playerView == null || !screen.equals("live")) return;
         lastPlaybackDiagnostic = "";
+        if (preferCompat) { startCompat(); return; }
+        playerView.setVisibility(View.VISIBLE);
+        if (compatView != null) compatView.setVisibility(View.GONE);
         try {
             URI playback = Protocol.playbackUri(Protocol.withCredentials(liveCamera.rtsp, liveCamera.user, liveCamera.password));
             boolean secure = playback.getScheme().equalsIgnoreCase("rtsps");
@@ -411,6 +420,12 @@ public final class MainActivity extends ComponentActivity {
                         if (pin.isEmpty() && !cameraTls.presentedFingerprint.isEmpty()) {
                             showCertificateApproval(tlsEndpoint, cameraTls.presentedFingerprint);
                         } else message("Camera certificate changed or failed verification. Check the camera identity before resetting its saved certificate.");
+                        return;
+                    }
+                    if (secure && lastPlaybackDiagnostic.contains("missing SDP fmtp attribute")) {
+                        preferCompat = true;
+                        if (liveStatus != null) liveStatus.setText("Camera SDP lacks fmtp. Switching to H.264 compatibility mode...");
+                        playerView.post(() -> { if (screen.equals("live") && preferCompat) startPlayer(); });
                         return;
                     }
                     String msg = "Playback failed (" + error.getErrorCodeName() + "). Check address, credentials, TLS port and H.264 stream support.";
@@ -470,7 +485,40 @@ public final class MainActivity extends ComponentActivity {
                 startPlayer();
             }).show();
     }
-    private void releasePlayer() { if (player != null) { if (playerView != null) playerView.setPlayer(null); player.release(); player = null; } }
+    private void startCompat() {
+        if (liveCamera == null || playerView == null) return;
+        playerView.setVisibility(View.GONE);
+        if (compatView == null) {
+            compatView = new android.view.SurfaceView(this);
+            android.view.ViewGroup parent = (android.view.ViewGroup)playerView.getParent();
+            parent.addView(compatView,parent.indexOfChild(playerView),new LinearLayout.LayoutParams(-1,0,1));
+            compatView.getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
+                @Override public void surfaceCreated(android.view.SurfaceHolder holder) { if (preferCompat && screen.equals("live")) launchCompat(holder.getSurface()); }
+                @Override public void surfaceChanged(android.view.SurfaceHolder holder,int format,int w,int h) {}
+                @Override public void surfaceDestroyed(android.view.SurfaceHolder holder) { if (compat != null) { compat.close(); compat = null; } }
+            });
+        }
+        compatView.setVisibility(View.VISIBLE);
+        if (compatView.getHolder().getSurface().isValid()) launchCompat(compatView.getHolder().getSurface());
+        if (liveStatus != null && compat == null) liveStatus.setText("Waiting for video surface...");
+    }
+    private void launchCompat(android.view.Surface surface) {
+        if (compat != null || liveCamera == null || !surface.isValid()) return;
+        final int page = generation;
+        H264Compat.Listener callbacks = new H264Compat.Listener() {
+            @Override public void status(String message) { runOnUiThread(() -> {
+                if (generation != page || !preferCompat || compat == null) return;
+                if (liveStatus != null) liveStatus.setText(message); else message(message);
+                if (message.startsWith("Compatibility mode failed")) lastPlaybackDiagnostic = message;
+            }); }
+            @Override public void certificate(String endpoint,String fingerprint) { runOnUiThread(() -> {
+                if (generation == page && preferCompat && compat != null) showCertificateApproval(endpoint,fingerprint);
+            }); }
+        };
+        compat = new H264Compat(liveCamera,surface,callbacks);
+        compat.start();
+    }
+    private void releasePlayer() { if (compat != null) { compat.close(); compat = null; } if (player != null) { if (playerView != null) playerView.setPlayer(null); player.release(); player = null; } }
     private void ptz(float x, float y) {
         CameraRecord r = liveCamera.copy(); runTask(ptzStatus, "Sending PTZ command...", () -> { Onvif.move(r, x, y); return true; }, ok -> ptzStatus.setText("PTZ command complete"));
     }
