@@ -19,6 +19,7 @@ final class CameraTlsSocketFactory extends SocketFactory {
     private final SSLSocketFactory tls;
     volatile String presentedFingerprint = "";
     volatile boolean certificateRejected = false;
+    volatile String verifiedProtocol = "not completed";
 
     CameraTlsSocketFactory(URI uri, String pin) throws GeneralSecurityException {
         host = uri.getHost(); port = uri.getPort(); this.pin = pin == null ? "" : pin;
@@ -82,6 +83,7 @@ final class CameraTlsSocketFactory extends SocketFactory {
                 certificateRejected = true;
                 throw new SSLPeerUnverifiedException("Camera certificate does not identify this host");
             }
+            verifiedProtocol = socket.getSession().getProtocol();
             socket.setSoTimeout(0);
             return socket;
         } catch (IOException | RuntimeException e) {

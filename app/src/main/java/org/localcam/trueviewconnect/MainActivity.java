@@ -56,6 +56,7 @@ public final class MainActivity extends ComponentActivity {
     private ExoPlayer player;
     private PlayerView playerView;
     private TextView liveStatus, ptzStatus;
+    private String lastPlaybackDiagnostic = "";
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -379,12 +380,14 @@ public final class MainActivity extends ComponentActivity {
                 ptzStatus = text("PTZ: tap for a short movement", 12, MUTED, false); add(l, ptzStatus, 6);
                 LinearLayout row = horizontal(); weighted(row, button("\u2190", false, () -> ptz(-0.35f, 0)), 0); weighted(row, button("\u2191", false, () -> ptz(0, 0.35f)), 5); weighted(row, button("Stop", false, () -> ptz(0, 0)), 5); weighted(row, button("\u2193", false, () -> ptz(0, -0.35f)), 5); weighted(row, button("\u2192", false, () -> ptz(0.35f, 0)), 5); add(l, row, 4);
             }
+            add(l, button("Diagnose stream", false, this::diagnoseStream), 8);
             add(l, button("Edit / save camera", false, () -> { full = false; showEdit(liveCamera); }), 8);
         }
         startPlayer();
     }
     private void startPlayer() {
         releasePlayer(); if (liveCamera == null || playerView == null || !screen.equals("live")) return;
+        lastPlaybackDiagnostic = "";
         try {
             URI playback = Protocol.playbackUri(Protocol.withCredentials(liveCamera.rtsp, liveCamera.user, liveCamera.password));
             boolean secure = playback.getScheme().equalsIgnoreCase("rtsps");
@@ -402,6 +405,7 @@ public final class MainActivity extends ComponentActivity {
                     else if (state == Player.STATE_ENDED) liveStatus.setText("Stream ended; reconnect if needed.");
                 }
                 @Override public void onPlayerError(PlaybackException error) {
+                    lastPlaybackDiagnostic = error.getErrorCodeName() + "\n" + (cameraTls == null ? "" : "TLS verified: " + cameraTls.verifiedProtocol + "\n") + StreamDiagnostics.playbackError(error);
                     if (cameraTls != null && cameraTls.certificateRejected) {
                         if (liveStatus != null) liveStatus.setText("Camera TLS certificate rejected.");
                         if (pin.isEmpty() && !cameraTls.presentedFingerprint.isEmpty()) {
@@ -419,13 +423,32 @@ public final class MainActivity extends ComponentActivity {
                             if (cause.getCause() == cause) break; cause = cause.getCause();
                         }
                     }
-                    if (liveStatus != null) liveStatus.setText(msg); else message(msg);
+                    if (liveStatus != null) liveStatus.setText(msg + "\nTap Diagnose stream for details."); else message(msg);
                 }
             });
             RtspMediaSource.Factory source = new RtspMediaSource.Factory().setForceUseRtpTcp(true);
             if (cameraTls != null) source.setSocketFactory(cameraTls);
             player.setMediaSource(source.createMediaSource(MediaItem.fromUri(stream))); player.prepare(); player.play();
         } catch (Exception e) { releasePlayer(); if (liveStatus != null) liveStatus.setText("Invalid or unsupported RTSP configuration."); else message("Invalid or unsupported RTSP configuration."); }
+    }
+    private void diagnoseStream() {
+        if (liveCamera == null || !screen.equals("live")) return;
+        if (busyGeneration == generation) return;
+        CameraRecord snapshot = liveCamera.copy();
+        String previous = lastPlaybackDiagnostic;
+        releasePlayer();
+        runTask(liveStatus, "Checking TLS, RTSP and SDP...", () -> StreamDiagnostics.probe(snapshot), report -> {
+            if (liveStatus != null) liveStatus.setText("Diagnostic complete. Reconnect to resume playback.");
+            String details = (previous.isEmpty() ? "" : "Playback error:\n" + previous + "\n\n") + report;
+            TextView view = text(details, 14, TEXT, false);
+            view.setPadding(dp(16),dp(12),dp(16),dp(12)); view.setTextIsSelectable(true);
+            ScrollView scroll = new ScrollView(this); scroll.addView(view);
+            new AlertDialog.Builder(this).setTitle("Stream diagnostic").setView(scroll)
+                .setNeutralButton("Copy report", (d,w) -> {
+                    android.content.ClipboardManager clipboard = (android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Camera diagnostic",details));
+                }).setPositiveButton("Close", null).show();
+        });
     }
     private void showCertificateApproval(String endpoint, String fingerprint) {
         if (liveCamera == null || !screen.equals("live") || !endpoint.equals(Protocol.tlsEndpoint(liveCamera.rtsp))) return;
