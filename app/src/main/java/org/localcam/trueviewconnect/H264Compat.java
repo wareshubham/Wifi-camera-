@@ -29,7 +29,9 @@ final class H264Compat implements AutoCloseable {
     private Thread thread;
     private MediaCodec codec;
     private long lastPts = -1;
-    private byte[] configuredSps, configuredPps;
+    private byte[] configuredVps, configuredSps, configuredPps;
+    private boolean hevc;
+    private long videoPackets, videoFrames;
     private boolean displayed;
     private URI endpoint;
     private BufferedInputStream in;
@@ -45,7 +47,7 @@ final class H264Compat implements AutoCloseable {
         this.camera = camera.copy(); this.surface = surface; this.listener = listener;
     }
     void start() {
-        thread = new Thread(this::run, "Camera-H264"); thread.start();
+        thread = new Thread(this::run, "Camera-Video"); thread.start();
     }
     @Override public void close() {
         stopped = true;
@@ -80,13 +82,14 @@ final class H264Compat implements AutoCloseable {
             ensureOk(description,stage);
             if (!stopped) listener.description("Playback DESCRIBE: " + description.code + "\n" + StreamDiagnostics.sdpSummary(description.body));
             Video video = selectVideo(description.body);
+            hevc = video.hevc;
             URI base = endpoint;
             String advertisedBase = description.headers.get("content-base");
             if (advertisedBase == null) advertisedBase = description.headers.get("content-location");
             if (advertisedBase != null && !advertisedBase.isEmpty()) base = validateTarget(endpoint.resolve(advertisedBase));
             URI track = controlUri(base,video.control);
             URI aggregate = video.aggregate.isEmpty() || video.aggregate.equals("*") ? endpoint : controlUri(base,video.aggregate);
-            tell("H.264 video found. " + (video.sps == null || video.pps == null ? "Waiting for in-band decoder parameters." : "Decoder parameters advertised."));
+            tell(codecName() + " video found. " + (video.sps == null || video.pps == null || (hevc && video.vps == null) ? "Waiting for in-band decoder parameters." : "Decoder parameters advertised."));
             stage = "SETUP";
             Response setup = request("SETUP",track,"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
             ensureOk(setup,stage);
@@ -105,9 +108,10 @@ final class H264Compat implements AutoCloseable {
             if (videoChannel > 255) throw new IOException("Invalid RTP channel.");
             stage = "PLAY";
             ensureOk(request("PLAY",aggregate,"Range: npt=0.000-\r\n"),stage);
-            tell("PLAY accepted. Waiting for H.264 frames...");
+            tell("PLAY accepted. Waiting for " + codecName() + " frames...");
             stage = "RTP video";
-            Assembler a = new Assembler(video.sps,video.pps,video.payload);
+            Assembler a = new Assembler(video.vps,video.sps,video.pps,video.payload,hevc);
+            long firstMedia = System.nanoTime(), nextReport = firstMedia + 4000000000L;
             long nextKeepalive = System.nanoTime() + sessionKeepaliveMs*1000000L;
             while (!stopped) {
                 if (System.nanoTime() >= nextKeepalive) {
@@ -119,8 +123,19 @@ final class H264Compat implements AutoCloseable {
                     int ch = readByte(in), n = readByte(in)*256 + readByte(in);
                     byte[] packet = readBytes(in,n);
                     if (ch == videoChannel) {
+                        videoPackets++;
                         Frame frame = a.accept(packet);
-                        if (frame != null && a.sps != null && a.pps != null) decode(frame,a.sps,a.pps);
+                        if (frame != null) {
+                            videoFrames++;
+                            if (a.ready()) decode(frame,a.vps,a.sps,a.pps);
+                        }
+                        if (!displayed && System.nanoTime() >= nextReport) {
+                            tell(codecName() + " RTP packets: " + videoPackets + "; frames: " + videoFrames + "; " + a.parameterStatus());
+                            nextReport = System.nanoTime() + 4000000000L;
+                        }
+                        if (!displayed && System.nanoTime()-firstMedia > 30000000000L) {
+                            throw new IOException("Camera video not rendered after 30 seconds. " + a.parameterStatus() + "; RTP packets " + videoPackets + "; frames " + videoFrames);
+                        }
                     }
                 } else {
                     Response response = readResponse(first);
@@ -130,7 +145,7 @@ final class H264Compat implements AutoCloseable {
         } catch (Exception e) {
             if (!stopped) {
                 if (tls != null && tls.certificateRejected && camera.tlsPin.isEmpty() && !tls.presentedFingerprint.isEmpty()) listener.certificate(Protocol.tlsEndpoint(camera.rtsp),tls.presentedFingerprint);
-                else tell("Compatibility mode failed at " + stage + ": " + safeError(e));
+                else tell("Compatibility mode failed at " + stage + ": " + safeError(e) + (stage.equals("RTP video") ? " [packets=" + videoPackets + ", frames=" + videoFrames + "]" : ""));
             }
         } finally {
             if (codec != null) { try { codec.stop(); } catch (Exception ignored) {} try { codec.release(); } catch (Exception ignored) {} codec = null; }
@@ -143,7 +158,7 @@ final class H264Compat implements AutoCloseable {
         if (e instanceof javax.net.ssl.SSLException) return "TLS verification or negotiation failed.";
         String m = e.getMessage();
         if (m != null && m.length() <= 200 && m.matches("[A-Za-z0-9 .,:;()/_-]+") &&
-            (m.startsWith("Camera ") || m.startsWith("No H.264") || m.startsWith("SRTP") || m.startsWith("Unsupported ") || m.startsWith("RTSP ") || m.startsWith("Invalid ") || m.startsWith("Missing ") || m.startsWith("Compatibility "))) return m;
+            (m.startsWith("Camera ") || m.startsWith("No H.264") || m.startsWith("No supported H.264") || m.startsWith("SRTP") || m.startsWith("Unsupported ") || m.startsWith("RTSP ") || m.startsWith("Invalid ") || m.startsWith("Missing ") || m.startsWith("Compatibility "))) return m;
         return e.getClass().getSimpleName();
     }
 
@@ -180,7 +195,7 @@ final class H264Compat implements AutoCloseable {
         validateTarget(target);
         String uri = target.toASCIIString();
         String auth = challenge.isEmpty() ? "" : "Authorization: " + digest(challenge,user,password,method,uri,++nc) + "\r\n";
-        String text = method + " " + uri + " RTSP/1.0\r\nCSeq: " + (++seq) + "\r\nUser-Agent: TrueViewConnect/0.1.4\r\n" +
+        String text = method + " " + uri + " RTSP/1.0\r\nCSeq: " + (++seq) + "\r\nUser-Agent: TrueViewConnect/0.1.6\r\n" +
             (session.isEmpty() ? "" : "Session: " + session + "\r\n") + auth + extra + "\r\n";
         out.write(text.getBytes(StandardCharsets.UTF_8)); out.flush();
     }
@@ -256,44 +271,62 @@ final class H264Compat implements AutoCloseable {
     private static byte[] readBytes(InputStream in,int n)throws IOException{byte[] b=new byte[n];for(int i=0;i<n;){int k=in.read(b,i,n-i);if(k<0)throw new EOFException();i+=k;}return b;}
 
     static final class Video {
-        int payload;String control="",aggregate="";byte[] sps,pps;
+        int payload; boolean hevc; String control="",aggregate="";byte[] vps,sps,pps;
     }
     static Video selectVideo(String sdp)throws IOException{
         String aggregate="";List<String> section=new ArrayList<>();List<List<String>> tracks=new ArrayList<>();
         boolean media=false;
         for(String raw:sdp.split("\\r\\n|\\n|\\r")){
             String l=raw.trim();
-            if(l.startsWith("m=")){media=true;section=new ArrayList<>();tracks.add(section);}
-            if(media)section.add(l);else if(l.startsWith("a=control:"))aggregate=l.substring(10).trim();
+            if(l.regionMatches(true,0,"m=",0,2)){media=true;section=new ArrayList<>();tracks.add(section);}
+            if(media)section.add(l);else if(l.regionMatches(true,0,"a=control:",0,10))aggregate=l.substring(10).trim();
+            if(!media && (l.regionMatches(true,0,"a=crypto:",0,9)||l.regionMatches(true,0,"a=key-mgmt:",0,11))) throw new IOException("SRTP media encryption is not supported by this compatibility mode.");
         }
         for(List<String> track:tracks){
             if(track.isEmpty()||!track.get(0).regionMatches(true,0,"m=",0,2))continue;
             String[] m=track.get(0).substring(2).trim().split("\\s+");if(m.length<4||!m[0].equalsIgnoreCase("video"))continue;
             for(String l:track){
-                Matcher map=Pattern.compile("(?i)^a=rtpmap:\\s*(\\d{1,3})\\s+H264\\s*/\\s*90000(?:\\s*/\\s*\\d+)?$").matcher(l);
+                Matcher map=Pattern.compile("(?i)^a=rtpmap:\\s*(\\d{1,3})\\s+(H264|H265|HEVC)\\s*/\\s*90000(?:\\s*/\\s*\\d+)?$").matcher(l);
                 if(!map.matches())continue;
                 if(m[2].toUpperCase(Locale.ROOT).contains("SAVP"))throw new IOException("SRTP media encryption is not supported by this compatibility mode.");
                 if(!m[2].equalsIgnoreCase("RTP/AVP")&&!m[2].equalsIgnoreCase("RTP/AVP/TCP"))throw new IOException("Unsupported RTP video transport.");
-                Video v=new Video();v.payload=Integer.parseInt(map.group(1));v.aggregate=aggregate;
+                Video v=new Video();v.payload=Integer.parseInt(map.group(1));v.aggregate=aggregate;v.hevc=!map.group(2).equalsIgnoreCase("H264");
                 if(v.payload>127||!Arrays.asList(m).subList(3,m.length).contains(map.group(1)))continue;
                 for(String a:track){
-                    if(a.startsWith("a=crypto:"))throw new IOException("SRTP media encryption is not supported by this compatibility mode.");
-                    if(a.startsWith("a=control:"))v.control=a.substring(10).trim();
-                    if(a.startsWith("a=fmtp:"+v.payload+" ")){
-                        Matcher sets=Pattern.compile("(?:^|[;\\s])sprop-parameter-sets=([^;\\s]+)").matcher(a);
-                        if(sets.find())try{
-                            for(String encoded:sets.group(1).split(",")){
-                                byte[] nal=Base64.getDecoder().decode(encoded);
-                                if(nal.length>0&&nal.length<=65536){if((nal[0]&31)==7)v.sps=nal;else if((nal[0]&31)==8)v.pps=nal;}
+                    String lower=a.toLowerCase(Locale.ROOT);
+                    if(lower.startsWith("a=crypto:")||lower.startsWith("a=key-mgmt:"))throw new IOException("SRTP media encryption is not supported by this compatibility mode.");
+                    if(lower.startsWith("a=control:"))v.control=a.substring(10).trim();
+                    Matcher fmtp=Pattern.compile("(?i)^a=fmtp:\\s*(\\d{1,3})\\s+(.+)$").matcher(a);
+                    if(fmtp.matches() && Integer.parseInt(fmtp.group(1))==v.payload){
+                        for(String entry:fmtp.group(2).split(";")){
+                            String[] kv=entry.trim().split("=",2);
+                            if(kv.length!=2)continue;
+                            String name=kv[0].trim().toLowerCase(Locale.ROOT), value=kv[1].trim();
+                            if(v.hevc && name.equals("sprop-max-don-diff") && !value.equals("0"))
+                                throw new IOException("Unsupported HEVC decoding-order interleaving.");
+                            if(v.hevc && name.equals("tx-mode") && !value.equalsIgnoreCase("SRST"))
+                                throw new IOException("Unsupported multi-stream HEVC transmission mode.");
+                            if(!v.hevc && name.equals("packetization-mode") && value.equals("2"))
+                                throw new IOException("Unsupported H.264 interleaved packetization.");
+                            if((!v.hevc && name.equals("sprop-parameter-sets")) ||
+                               (v.hevc && (name.equals("sprop-vps")||name.equals("sprop-sps")||name.equals("sprop-pps")))){
+                                for(String encoded:value.split(","))try{
+                                    byte[] nal=Base64.getDecoder().decode(encoded.trim());
+                                    if(nal.length<(v.hevc?2:1)||nal.length>65536)continue;
+                                    int type=v.hevc?(nal[0]&126)>>1:nal[0]&31;
+                                    if(v.hevc&&type==32)v.vps=nal;
+                                    else if(type==(v.hevc?33:7))v.sps=nal;
+                                    else if(type==(v.hevc?34:8))v.pps=nal;
+                                }catch(IllegalArgumentException ignored){}
                             }
-                        }catch(IllegalArgumentException ignored){}
+                        }
                     }
                 }
                 if(v.control.isEmpty())throw new IOException("Missing video control URI.");
                 return v;
             }
         }
-        throw new IOException("No H.264 video track advertised.");
+        throw new IOException("No supported H.264 or H.265 video track advertised.");
     }
 
     static final class Frame {
@@ -301,11 +334,16 @@ final class H264Compat implements AutoCloseable {
         Frame(byte[] bytes,long timestamp,boolean key){this.bytes=bytes;this.timestamp=timestamp;this.key=key;}
     }
     static final class Assembler {
-        byte[] sps,pps;
+        byte[] vps,sps,pps;
         final int payload;
+        final boolean hevc;
+        int fragmentType=-1;
         long timestamp=-1;int sequence=-1;boolean broken, key, hasVcl;
         ByteArrayOutputStream au=new ByteArrayOutputStream(),fragment;
-        Assembler(byte[] sps,byte[] pps,int payload){this.sps=sps;this.pps=pps;this.payload=payload;}
+        Assembler(byte[] sps,byte[] pps,int payload){this(null,sps,pps,payload,false);}
+        Assembler(byte[] vps,byte[] sps,byte[] pps,int payload,boolean hevc){this.vps=vps;this.sps=sps;this.pps=pps;this.payload=payload;this.hevc=hevc;}
+        boolean ready(){return sps!=null&&pps!=null&&(!hevc||vps!=null);}
+        String parameterStatus(){return (hevc?"VPS "+(vps==null?"missing":"received")+", ":"")+"SPS "+(sps==null?"missing":"received")+", PPS "+(pps==null?"missing":"received");}
         Frame accept(byte[] b)throws IOException{
             if(b.length<12||(b[0]&0xc0)!=0x80||(b[1]&127)!=payload)return null;
             int pos=12+4*(b[0]&15),end=b.length;
@@ -319,8 +357,43 @@ final class H264Compat implements AutoCloseable {
             if(timestamp!=ts){au.reset();fragment=null;broken=false;key=false;hasVcl=false;timestamp=ts;}
             else if(gap){broken=true;fragment=null;}
             sequence=seq;
-            int type=b[pos]&31;
-            if(type>0&&type<24)nal(b,pos,end-pos);
+            int type=hevc?(b[pos]&126)>>1:b[pos]&31;
+            if(hevc) {
+                if(end-pos<2 || (b[pos]&128)!=0 || (b[pos+1]&7)==0) { broken=true;fragment=null; }
+                else if(type<48) { if(fragment!=null){broken=true;fragment=null;} nal(b,pos,end-pos); }
+                else if(type==48) {
+                    if(fragment!=null){broken=true;fragment=null;}
+                    pos+=2;
+                    // RFC 7798 AP, without DONL/DOND (the default when SDP omits fmtp).
+                    int start=pos, count=0;
+                    while(pos+2<=end){
+                        int n=(b[pos]&255)*256+(b[pos+1]&255);pos+=2;
+                        if(n<2||pos+n>end||((b[pos]&126)>>1)>=48){broken=true;break;}
+                        pos+=n;count++;
+                    }
+                    if(pos!=end||count<2)broken=true;
+                    if(!broken){pos=start;while(pos<end){int n=(b[pos]&255)*256+(b[pos+1]&255);pos+=2;nal(b,pos,n);pos+=n;}}
+                } else if(type==49 && end-pos>3) {
+                    int header=b[pos+2]&255, fuType=header&63;
+                    boolean start=(header&128)!=0, finish=(header&64)!=0;
+                    if((start&&finish)||fuType>=48){broken=true;fragment=null;}
+                    else {
+                        if(start){
+                            if(fragment!=null)broken=true;
+                            fragment=new ByteArrayOutputStream();
+                            fragmentType=fuType;
+                            fragment.write((b[pos]&129)|(fuType<<1));
+                            fragment.write(b[pos+1]&255);
+                        }
+                        if(fragment==null||fragmentType!=fuType){broken=true;fragment=null;}
+                        else {
+                            if(fragment.size()+end-pos-3>LIMIT)throw new IOException("Camera video frame exceeds buffer limit.");
+                            fragment.write(b,pos+3,end-pos-3);
+                            if(finish){byte[] f=fragment.toByteArray();nal(f,0,f.length);fragment=null;}
+                        }
+                    }
+                } else {broken=true;fragment=null;}
+            } else if(type>0&&type<24)nal(b,pos,end-pos);
             else if(type==24){
                 pos++;while(pos+2<=end){int n=(b[pos]&255)*256+(b[pos+1]&255);pos+=2;if(n==0||pos+n>end){broken=true;break;}nal(b,pos,n);pos+=n;}
                 if(pos!=end)broken=true;
@@ -341,31 +414,51 @@ final class H264Compat implements AutoCloseable {
         }
         private void nal(byte[] b,int offset,int n)throws IOException{
             if(n<=0)return;
-            int type=b[offset]&31;
-            if(type==7&&n<=65536)sps=Arrays.copyOfRange(b,offset,offset+n);
-            if(type==8&&n<=65536)pps=Arrays.copyOfRange(b,offset,offset+n);
-            if(type>=1&&type<=5)hasVcl=true;
-            if(type==5)key=true;
+            if(hevc && (n<2||(b[offset]&128)!=0||(b[offset+1]&7)==0)){broken=true;return;}
+            int type=hevc?(b[offset]&126)>>1:b[offset]&31;
+            if(!broken){
+                if(hevc&&type==32&&n<=65536)vps=Arrays.copyOfRange(b,offset,offset+n);
+                if(type==(hevc?33:7)&&n<=65536)sps=Arrays.copyOfRange(b,offset,offset+n);
+                if(type==(hevc?34:8)&&n<=65536)pps=Arrays.copyOfRange(b,offset,offset+n);
+            }
+            if(hevc?type<=31:type>=1&&type<=5)hasVcl=true;
+            if(hevc?(type>=16&&type<=21):type==5)key=true;
             if(au.size()+4+n>LIMIT)throw new IOException("Camera video frame exceeds buffer limit.");
             au.write(START,0,START.length);au.write(b,offset,n);
         }
     }
     private static byte[] annex(byte[] nal){byte[] r=new byte[nal.length+4];System.arraycopy(START,0,r,0,4);System.arraycopy(nal,0,r,4,nal.length);return r;}
     private long previousTimestamp=-1, elapsedTicks=0;
-    private void decode(Frame frame,byte[] sps,byte[] pps)throws Exception{
+    private String codecName(){return hevc?"H.265/HEVC":"H.264/AVC";}
+    private void decode(Frame frame,byte[] vps,byte[] sps,byte[] pps)throws Exception{
         if(stopped||!surface.isValid())return;
-        if(codec==null||!Arrays.equals(configuredSps,sps)||!Arrays.equals(configuredPps,pps)){
+        if(codec==null||!Arrays.equals(configuredVps,vps)||!Arrays.equals(configuredSps,sps)||!Arrays.equals(configuredPps,pps)){
             if(!frame.key)return;
             if(codec!=null){try{codec.stop();}finally{codec.release();codec=null;}}
-            NalUnitUtil.SpsData info=NalUnitUtil.parseSpsNalUnit(sps,0,sps.length);
-            if(info.width<=0||info.height<=0||info.width>8192||info.height>8192)throw new IOException("Invalid H.264 video dimensions.");
-            MediaFormat format=MediaFormat.createVideoFormat("video/avc",info.width,info.height);
-            format.setByteBuffer("csd-0",java.nio.ByteBuffer.wrap(annex(sps)));
-            format.setByteBuffer("csd-1",java.nio.ByteBuffer.wrap(annex(pps)));
+            int width,height;
+            if(hevc){
+                NalUnitUtil.H265SpsData info=NalUnitUtil.parseH265SpsNalUnit(sps,0,sps.length,null);
+                width=info.width;height=info.height;
+            }else{
+                NalUnitUtil.SpsData info=NalUnitUtil.parseSpsNalUnit(sps,0,sps.length);
+                width=info.width;height=info.height;
+            }
+            if(width<=0||height<=0||width>8192||height>8192)throw new IOException("Invalid video dimensions.");
+            String mime=hevc?"video/hevc":"video/avc";
+            MediaFormat format=MediaFormat.createVideoFormat(mime,width,height);
+            if(hevc){
+                ByteArrayOutputStream csd=new ByteArrayOutputStream();
+                csd.write(annex(vps));csd.write(annex(sps));csd.write(annex(pps));
+                format.setByteBuffer("csd-0",java.nio.ByteBuffer.wrap(csd.toByteArray()));
+            }else{
+                format.setByteBuffer("csd-0",java.nio.ByteBuffer.wrap(annex(sps)));
+                format.setByteBuffer("csd-1",java.nio.ByteBuffer.wrap(annex(pps)));
+            }
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,LIMIT);
-            codec=MediaCodec.createDecoderByType("video/avc");codec.configure(format,surface,null,0);codec.start();
-            configuredSps=sps.clone();configuredPps=pps.clone();
-            tell("H.264 decoder configured: "+info.width+" x "+info.height+".");
+            codec=MediaCodec.createDecoderByType(mime);codec.configure(format,surface,null,0);codec.start();
+            configuredVps=vps==null?null:vps.clone();configuredSps=sps.clone();configuredPps=pps.clone();
+            tell(codecName()+" decoder configured: "+width+" x "+height+".");
+
         }
         if(previousTimestamp!=-1){long delta=(frame.timestamp-previousTimestamp)&0xffffffffL;if(delta<900000)elapsedTicks+=delta;}
         previousTimestamp=frame.timestamp;
@@ -383,7 +476,7 @@ final class H264Compat implements AutoCloseable {
         MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
         for(int i=0;i<16;i++){
             int idx=codec.dequeueOutputBuffer(info,0);
-            if(idx>=0){codec.releaseOutputBuffer(idx,true);if(!displayed){displayed=true;tell("Encrypted H.264 live video - compatibility mode (video only).");}}
+            if(idx>=0){codec.releaseOutputBuffer(idx,true);if(!displayed){displayed=true;tell("Encrypted "+codecName()+" live video - compatibility mode (video only).");}}
             else if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)continue;else break;
         }
     }

@@ -170,7 +170,7 @@ public final class MainActivity extends ComponentActivity {
             LinearLayout row = horizontal(); weighted(row, button("Live view", true, () -> showLive(r.copy())), 0); weighted(row, button("Edit", false, () -> showEdit(r.copy())), 7); weighted(row, button("Remove", false, () -> confirmRemove(r)), 7); add(c, row, 12);
         }
         LinearLayout help = card(l); add(help, text("Before connecting", 16, TEXT, true), 0);
-        note(help, "Enable ONVIF/RTSP on the camera if available. Use its own camera credentials and select an H.264 stream. Vendor-only setup and remote cloud viewing are not supported.");
+        note(help, "Enable ONVIF/RTSP on the camera if available. Use its own camera credentials and select an H.264 or H.265 stream. Vendor-only setup and remote cloud viewing are not supported.");
         add(help, button("Official Trueview downloads", false, this::vendor), 10);
     }
     private void vendor() { launch(new Intent(Intent.ACTION_VIEW, Uri.parse("https://trueview.co.in/downloads/"))); }
@@ -272,7 +272,7 @@ public final class MainActivity extends ComponentActivity {
         runTask(f.status, "Reading ONVIF capabilities and media profiles...", () -> Onvif.inspect(r), services -> {
             if (!sameConnectionForm(f, r)) { f.status.setText("Camera settings changed; run discovery again."); return; }
             String[] names = services.profiles.stream().map(Onvif.Profile::toString).toArray(String[]::new);
-            f.status.setText("Found " + names.length + " media profile(s). Choose H.264 if available.");
+            f.status.setText("Found " + names.length + " media profile(s). Select a video profile; actual codec is detected from SDP.");
             new AlertDialog.Builder(this).setTitle("Select stream profile").setItems(names, (dialog, which) -> {
                 Onvif.Profile p = services.profiles.get(which);
                 runTask(f.status, "Requesting RTSP stream URI...", () -> Onvif.stream(r, services, p), uri -> {
@@ -385,7 +385,7 @@ public final class MainActivity extends ComponentActivity {
                 ptzStatus = text("PTZ: tap for a short movement", 12, MUTED, false); add(l, ptzStatus, 6);
                 LinearLayout row = horizontal(); weighted(row, button("\u2190", false, () -> ptz(-0.35f, 0)), 0); weighted(row, button("\u2191", false, () -> ptz(0, 0.35f)), 5); weighted(row, button("Stop", false, () -> ptz(0, 0)), 5); weighted(row, button("\u2193", false, () -> ptz(0, -0.35f)), 5); weighted(row, button("\u2192", false, () -> ptz(0.35f, 0)), 5); add(l, row, 4);
             }
-            add(l, button("H.264 compatibility mode", false, () -> { preferCompat = true; startPlayer(); }), 8);
+            add(l, button("H.264/H.265 compatibility mode", false, () -> { preferCompat = true; startPlayer(); }), 8);
             add(l, button("Standard player", false, () -> { preferCompat = false; startPlayer(); }), 4);
             add(l, button("Diagnose stream", false, this::diagnoseStream), 8);
             add(l, button("Edit / save camera", false, () -> { full = false; showEdit(liveCamera); }), 8);
@@ -425,11 +425,11 @@ public final class MainActivity extends ComponentActivity {
                     }
                     if (secure && lastPlaybackDiagnostic.contains("missing SDP fmtp attribute")) {
                         preferCompat = true;
-                        if (liveStatus != null) liveStatus.setText("Camera SDP lacks fmtp. Switching to H.264 compatibility mode...");
+                        if (liveStatus != null) liveStatus.setText("Camera SDP lacks fmtp. Switching to H.264/H.265 compatibility mode...");
                         playerView.post(() -> { if (screen.equals("live") && preferCompat) startPlayer(); });
                         return;
                     }
-                    String msg = "Playback failed (" + error.getErrorCodeName() + "). Check address, credentials, TLS port and H.264 stream support.";
+                    String msg = "Playback failed (" + error.getErrorCodeName() + "). Check address, credentials, TLS port and H.264/H.265 stream support.";
                     if (secure) {
                         Throwable cause = error;
                         while (cause != null) {
