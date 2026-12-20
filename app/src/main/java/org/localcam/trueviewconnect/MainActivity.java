@@ -52,6 +52,8 @@ public final class MainActivity extends ComponentActivity {
     private LinearLayout content;
     private Form form;
     private ActivityResultLauncher<ScanOptions> scanner;
+    private ActivityResultLauncher<String> pairingPicker;
+    private java.util.function.Consumer<Uri> pairingResult;
     private CameraRecord liveCamera;
     private ExoPlayer player;
     private PlayerView playerView;
@@ -70,6 +72,9 @@ public final class MainActivity extends ComponentActivity {
         getWindow().getDecorView().setSystemUiVisibility(0);
         store = new CameraStore(this);
         try { cameras = store.load(); } catch (Exception e) { storeHealthy = false; }
+        pairingPicker = registerForActivityResult(new androidx.activity.result.contract.ActivityResultContracts.GetContent(), uri -> {
+            if (uri != null && pairingResult != null) pairingResult.accept(uri);
+        });
         scanner = registerForActivityResult(new ScanContract(), result -> {
             if (result.getContents() == null) return;
             if (!screen.equals("edit") || form == null) showEdit(new CameraRecord());
@@ -128,7 +133,7 @@ public final class MainActivity extends ComponentActivity {
         setContentView(root); root.requestApplyInsets();
     }
     private LinearLayout page(String name, boolean scroll) {
-        releasePlayer(); generation++; busyGeneration = -1; screen = name; form = null;
+        releasePlayer(); generation++; busyGeneration = -1; screen = name; form = null; pairingResult = null;
         LinearLayout root = vertical(); installRoot(root, name.equals("live"));
         if (scroll) {
             ScrollView s = new ScrollView(this); s.setFillViewport(true); s.setClipToPadding(false); root.addView(s, new LinearLayout.LayoutParams(-1, -1));
@@ -316,7 +321,7 @@ public final class MainActivity extends ComponentActivity {
     }
     private void showWifi() {
         LinearLayout l = page("wifi", true);
-        backHeader(l, "Wi-Fi setup", "Generate a standard Wi-Fi QR code or a model-specific payload that you already know. Neither is a verified Trueview provisioning protocol.");
+        backHeader(l, "Wi-Fi setup", "Use a saved pairing screenshot offline or generate a standard QR. Camera acceptance depends on firmware.");
         LinearLayout intro = card(l); add(intro, text("1  Prepare the camera", 18, TEXT, true), 0);
         note(intro, "Use your model's official instructions to put the camera in pairing mode. Many models require TrueCloud or TrueCloud Plus and Bluetooth or a camera hotspot. Most older models require 2.4 GHz Wi-Fi.");
         add(intro, button("Open phone Wi-Fi settings", false, () -> launch(new Intent(Settings.ACTION_WIFI_SETTINGS))), 10);
@@ -346,6 +351,41 @@ public final class MainActivity extends ComponentActivity {
                 qr.setImageBitmap(qrBitmap(payload)); qr.setVisibility(View.VISIBLE); qrStatus.setText("Standard Wi-Fi QR. Contains your Wi-Fi password; keep it private. Trueview camera pairing is unverified.");
             } catch (Exception e) { clear.run(); message(e instanceof IllegalArgumentException ? e.getMessage() : "Could not encode QR code."); }
         }), 12);
+        note(c, "Experimental TrueCloud pairing • Enter a visible 2.4 GHz WPA2 network above. Choose your own saved setup screenshot. The app reads it locally and replaces the Wi-Fi fields. Account binding may still need internet.");
+        pairingResult = uri -> {
+            clear.run();
+            final int pageId = generation;
+            qrStatus.setText("Reading pairing screenshot…");
+            worker.execute(() -> {
+                String decoded;
+                try { decoded = readPairingImage(uri); }
+                catch (Exception ignored) { decoded = null; }
+                final String template = decoded;
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing() || generation != pageId) return;
+                    clear.run();
+                    if (template == null) {
+                        qrStatus.setText("Could not read QR. Choose a clear screenshot of the pairing code.");
+                        return;
+                    }
+                    try {
+                        if (security.getSelectedItemPosition() != 0 || hidden.isChecked())
+                            throw new IllegalArgumentException();
+                        String payload = PairingQr.rewrite(template, value(ssid), value(password));
+                        qr.setImageBitmap(qrBitmap(payload));
+                        qr.setVisibility(View.VISIBLE);
+                        qrStatus.setText("Keep this code private. Show it to the camera from 15–25 cm. Check the router’s DHCP leases, then try ONVIF discovery on the same LAN.");
+                    } catch (Exception ignored) {
+                        qrStatus.setText("Check the screenshot format and network. Use a visible SSID (1–32 bytes) and WPA2 password (8–63 printable ASCII characters).");
+                    }
+                });
+            });
+        };
+        add(c, button("Use TrueCloud QR screenshot", true, () -> {
+            clear.run();
+            try { pairingPicker.launch("image/*"); }
+            catch (Exception ignored) { message("No image picker available."); }
+        }), 10);
         add(c, qrStatus, 12);
         LinearLayout.LayoutParams qp = new LinearLayout.LayoutParams(-1, dp(280)); qp.topMargin = dp(10); c.addView(qr, qp);
         add(c, button("Clear QR and Wi-Fi password", false, () -> { clear.run(); password.setText(""); }), 10);
@@ -361,6 +401,32 @@ public final class MainActivity extends ComponentActivity {
         add(advanced, button("Clear custom QR", false, () -> { raw.setText(""); custom.setImageDrawable(null); custom.setVisibility(View.GONE); }), 10);
         note(l, "Once the camera joins your network, return to Cameras and use Discover LAN. Screenshots are disabled to protect credentials.");
     }
+    private String readPairingImage(Uri uri) throws Exception {
+        if (!"content".equals(uri.getScheme())) throw new java.io.IOException();
+        android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+            android.graphics.BitmapFactory.decodeStream(in, null, opts);
+        }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0 || Math.max(opts.outWidth, opts.outHeight) > 16384)
+            throw new java.io.IOException();
+        opts.inJustDecodeBounds = false;
+        opts.inSampleSize = 1;
+        while (Math.max(opts.outWidth, opts.outHeight) / opts.inSampleSize > 2048) opts.inSampleSize *= 2;
+        Bitmap bitmap;
+        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+            bitmap = android.graphics.BitmapFactory.decodeStream(in, null, opts);
+        }
+        if (bitmap == null) throw new java.io.IOException();
+        int w = bitmap.getWidth(), h = bitmap.getHeight();
+        int[] rgb = new int[w*h];
+        bitmap.getPixels(rgb, 0, w, 0, 0, w, h);
+        bitmap.recycle();
+        com.google.zxing.RGBLuminanceSource source = new com.google.zxing.RGBLuminanceSource(w, h, rgb);
+        return new com.google.zxing.qrcode.QRCodeReader().decode(new com.google.zxing.BinaryBitmap(
+                new com.google.zxing.common.HybridBinarizer(source))).getText();
+    }
+
     private Bitmap qrBitmap(String payload) throws Exception {
         Map<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class); hints.put(EncodeHintType.CHARACTER_SET, "UTF-8"); hints.put(EncodeHintType.MARGIN, 4);
         BitMatrix matrix = new MultiFormatWriter().encode(payload, BarcodeFormat.QR_CODE, 768, 768, hints);
