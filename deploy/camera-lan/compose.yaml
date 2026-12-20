@@ -1,0 +1,23 @@
+# Camera LAN • Linux host with Docker Engine and Compose v2
+# Keep this file outside any existing Home Assistant installation.
+# Start from this directory using docker compose up -d
+# Local dashboard http://HOST_LAN_IP:8123
+# Keep /config private. The named volume persists across container updates.
+# No USB, Bluetooth or privileged host access is required for IP cameras.
+name: camera-lan
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - ha_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  ha_config: {}
